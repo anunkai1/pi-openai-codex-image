@@ -62,16 +62,33 @@ async function persistFirst(resp: OpenAICodexImageResponse, outputDir: string, f
 	return writeBase64(b64, outputDir, ext);
 }
 
-async function formatResult(prompt: string, model: string, resp: OpenAICodexImageResponse, outputDir: string, fallbackExt: string) {
+/** Pi's failure contract: `isError: true` (a bare `details.error` reads as success). */
+function toolError(text: string, details: ImageResultDetails): AgentToolResult<ImageResultDetails> {
+	return { isError: true, content: [{ type: "text", text }], details };
+}
+
+/** Small response metadata only: the base64 image is already saved under /uploads
+ *  and must never be copied into the persisted transcript. */
+function responseMeta(resp: OpenAICodexImageResponse): ImageResultMeta {
+	const meta: ImageResultMeta = {};
+	if (typeof resp.output_format === "string") meta.output_format = resp.output_format;
+	if (typeof resp.size === "string") meta.size = resp.size;
+	if (typeof resp.quality === "string") meta.quality = resp.quality;
+	if (typeof resp.background === "string") meta.background = resp.background;
+	if (resp.usage && typeof resp.usage === "object") meta.usage = resp.usage;
+	return meta;
+}
+
+async function formatResult(prompt: string, model: string, resp: OpenAICodexImageResponse, outputDir: string, fallbackExt: string): Promise<AgentToolResult<ImageResultDetails>> {
 	const url = await persistFirst(resp, outputDir, fallbackExt);
 	const meta = [resp.size, resp.quality ? `quality ${resp.quality}` : null, resp.background ? `background ${resp.background}` : null]
 		.filter(Boolean)
 		.join(", ");
 	if (!url) {
-		return {
-			content: [{ type: "text" as const, text: `OpenAI Codex returned no decodable image for model '${model}' and prompt "${prompt.slice(0, 200)}".` }],
-			details: { model, images: [], response: resp },
-		};
+		return toolError(
+			`OpenAI Codex returned no decodable image for model '${model}' and prompt "${prompt.slice(0, 200)}".`,
+			{ error: "no decodable image", model, images: [], ...responseMeta(resp) },
+		);
 	}
 	const lines = [
 		`Generated 1 image with **${model}** via OpenAI Codex OAuth${meta ? ` (${meta})` : ""}:`,
@@ -83,16 +100,22 @@ async function formatResult(prompt: string, model: string, resp: OpenAICodexImag
 	];
 	return {
 		content: [{ type: "text" as const, text: lines.join("\n") }],
-		details: { model, images: [url], response: resp },
+		details: { model, images: [url], ...responseMeta(resp) },
 	};
 }
 
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-interface ImageResultDetails {
+interface ImageResultMeta {
+	output_format?: string;
+	size?: string;
+	quality?: string;
+	background?: string;
+	usage?: Record<string, unknown>;
+}
+interface ImageResultDetails extends ImageResultMeta {
 	model: string | null;
 	images: string[];
-	response?: OpenAICodexImageResponse;
 	error?: string;
 }
 
@@ -110,20 +133,20 @@ export default function (pi: ExtensionAPI): void {
 			let auth;
 			try { auth = await getOpenAICodexAuth(); } catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
-				return { content: [{ type: "text", text: `Error resolving OpenAI Codex OAuth: ${msg}` }], details: { error: msg, model: null, images: [] } };
+				return toolError(`Error resolving OpenAI Codex OAuth: ${msg}`, { error: msg, model: null, images: [] });
 			}
 			if (!auth) {
-				return { content: [{ type: "text", text: "Error: no Codex subscription login found. Run `codex login` or connect Pi's OpenAI Codex provider. Pi's separate `openai` subscription-sharing login does not support image generation." }], details: { error: "openai-codex auth missing", model: null, images: [] } };
+				return toolError("Error: no Codex subscription login found. Run `codex login` or connect Pi's OpenAI Codex provider. Pi's separate `openai` subscription-sharing login does not support image generation.", { error: "openai-codex auth missing", model: null, images: [] });
 			}
 			const prompt = String(params.prompt ?? "").trim();
-			if (!prompt) return { content: [{ type: "text", text: "Error: prompt is required." }], details: { error: "missing prompt", model: null, images: [] } };
+			if (!prompt) return toolError("Error: prompt is required.", { error: "missing prompt", model: null, images: [] });
 			const model = resolveModel(params.model as string | null | undefined);
 			const { formatId, ext } = resolveFormat(params.format);
 			let inputImageUrl: string | undefined;
 			const rawInput = params.input_image as string | undefined;
 			if (rawInput && rawInput.trim().length > 0) {
 				const r = await resolveInputImageUrl(rawInput);
-				if ("error" in r) return { content: [{ type: "text", text: `Error: invalid input_image: ${r.error}` }], details: { error: r.error, model, images: [] } };
+				if ("error" in r) return toolError(`Error: invalid input_image: ${r.error}`, { error: r.error, model, images: [] });
 				inputImageUrl = r.url;
 			}
 			const outputDir = resolveOutputDir();
@@ -142,7 +165,7 @@ export default function (pi: ExtensionAPI): void {
 				return await formatResult(prompt, model, resp, outputDir, ext);
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
-				return { content: [{ type: "text", text: `Error generating image with OpenAI Codex '${model}': ${msg}` }], details: { error: msg, model, images: [] } };
+				return toolError(`Error generating image with OpenAI Codex '${model}': ${msg}`, { error: msg, model, images: [] });
 			}
 		},
 	});
